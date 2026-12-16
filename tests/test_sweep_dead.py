@@ -1195,19 +1195,29 @@ class GitSourceTest(unittest.TestCase):
         self.assertEqual(counts.get("closed"), 1)
         self.assertEqual(counts.get("stopped: time bound reached"), 1)
 
-    def test_sigterm_trips_deadline_and_sticks_through_close_restore(self):
-        # The job-timeout SIGTERM must stop the sweep between reads (so both TSVs flush in
-        # finally) without reviving the deadline an active close had popped for verification.
-        sd.GIT["deadline"] = sd.time.monotonic() + 3600
-        sd._sigterm(signal.SIGTERM, None)
-        self.assertTrue(sd.STOP["sigterm"])
-        self.assertLess(sd.time_left(), 0)
-        # close() pops the deadline, then restores it in finally: after SIGTERM the restore
-        # must re-trip, not revive the hour that was left.
-        sd.GIT["deadline"] = sd.time.monotonic() + 3600
-        sd.close(101, "a" * 40, "proofs/x.md", "c", "main")
-        self.assertLess(sd.time_left(), 0)
+    def test_sigterm_flushes_cache_and_cursor_without_skipping_undecided(self):
+        # A job-timeout SIGTERM mid-sweep must flush the closed cache and cursor
+        # (finally blocks) while leaving the undecided PR at the cursor for the
+        # next run -- not skip it, and not lose the closes already verified.
+        def handler(signum, frame):
+            sd._sigterm(signum, frame)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        old = signal.signal(signal.SIGTERM, handler)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        self.addCleanup(sd.STOP.pop, "sigterm", None)
+        sd.STOP.pop("sigterm", None)
+        real_read = sd.read
+        def read_then_sigterm(*args, **kwargs):
+            out = real_read(*args, **kwargs)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return out
+        sd.read = read_then_sigterm
+        self.addCleanup(setattr, sd, "read", real_read)
+        counts = self.sweep([101, 102, 103], "--run-seconds", "3600")
+        self.assertTrue(sd.STOP.get("sigterm"))
         self.assertEqual(self.writes, [101])
+        self.assertEqual(self.cursor, 101)  # 102 undecided: next run resumes there
+        self.assertEqual(counts.get("stopped: time bound reached"), 1)
 
     def test_batch_errors_do_not_amplify_and_retries_fit_budget(self):
         oids = [f"{i:040x}" for i in range(400)]
