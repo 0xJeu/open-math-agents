@@ -31,9 +31,9 @@ jobs:
     steps:
       - name: Record job start (the sweep budget is computed from it)
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-      - name: Restore cached base/.git (a full-history clone was the dominant step)
-        continue-on-error: true
+      - name: Restore cached base/.git (full history; the tool rejects shallow clones)
         uses: actions/cache/restore@v4
+        continue-on-error: true
         with:
           path: base/.git
           key: sweep-base-${{ github.run_id }}-${{ github.run_attempt }}
@@ -42,13 +42,14 @@ jobs:
         run: |
           t0=$(date +%s)
           if [ -d base/.git ]; then
-            git -C base fetch -q --filter=blob:none --no-tags origin main
+            git -C base fetch -q --filter=blob:none origin main
             git -C base checkout -q -B main FETCH_HEAD
             echo "incremental fetch: $(( $(date +%s) - t0 ))s"
           else
-            git clone -q --filter=blob:none --no-tags --no-checkout --single-branch --branch main "https://github.com/${{ github.repository }}" base
+            git clone -q --no-tags --filter=blob:none --no-checkout --single-branch --branch main "https://github.com/${{ github.repository }}" base
             git -C base sparse-checkout set tools
             git -C base checkout -q main
+            echo "cold clone: $(( $(date +%s) - t0 ))s"
           fi
           t0=$(date +%s)
           git -C base commit-graph write --reachable --changed-paths --split
@@ -63,8 +64,11 @@ jobs:
           key: sweep-closed-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: sweep-closed-
       - name: Sweep
-        # No step timeout-minutes (a step kill cannot be caught, so its TSVs would never flush);
-        # the sweep's own deadline is set from the job budget below, and a SIGTERM past it flushes.
+        # No timeout-minutes on this step: the old 70m cap cancelled the step before the
+        # sweep's deadline, so its finally-flush of sweep-closed.tsv/sweep-cursor.tsv never
+        # ran and the cursor never advanced. The 90m job timeout is the hard cap; the
+        # sweep's own budget below leaves 600s for the always() saves, and a SIGTERM at
+        # the job deadline trips the sweep deadline so both TSVs flush (see _sigterm).
         shell: bash  # propagate Python failures through tee
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -73,12 +77,16 @@ jobs:
           LIMIT: ${{ inputs.limit || '150' }}
           APPLY: ${{ github.event_name == 'schedule' && 'true' || inputs.apply }}
         run: |
-          elapsed=$(( $(date +%s) - ${JOB_START_EPOCH:-$(date +%s)} ))
-          budget=$(( 5400 - elapsed - 600 )); [ "$budget" -lt 60 ] && budget=60
-          echo "sweep budget: ${budget}s (elapsed ${elapsed}s)"
-          args=(--base base --limit "$LIMIT" --no-comment --source git --closed-cache sweep-closed.tsv --cursor sweep-cursor.tsv)
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          MAX_SECONDS=$(( 5400 - elapsed - 600 ))
+          if (( MAX_SECONDS < 60 )); then
+            echo "only ${MAX_SECONDS}s of sweep budget left after ${elapsed}s of setup; skipping sweep, cursor save still runs"
+            exit 0
+          fi
+          echo "setup took ${elapsed}s; sweep budget MAX_SECONDS=${MAX_SECONDS}"
+          args=(--base base --limit "$LIMIT" --no-comment --source git --closed-cache sweep-closed.tsv --cursor sweep-cursor.tsv --run-seconds "$MAX_SECONDS")
           [[ "$APPLY" == true ]] && args+=(--apply)
-          timeout -k 60 $(( budget + 300 )) python3 -I base/tools/sweep_dead.py "${args[@]}" | tee sweep-report.txt
+          python3 -I base/tools/sweep_dead.py "${args[@]}" | tee sweep-report.txt
       - name: Save the pull requests known closed and cursor (also after a failed or cancelled sweep)
         if: always() && (github.event_name == 'schedule' || inputs.apply) && hashFiles('sweep-closed.tsv', 'sweep-cursor.tsv') != ''
         uses: actions/cache/save@v4
@@ -88,10 +96,10 @@ jobs:
             sweep-closed.tsv
             sweep-cursor.tsv
           key: sweep-closed-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Save cached base/.git (next run fetches instead of cloning)
+      - name: Save cached base/.git for the next run's incremental fetch
         if: always() && hashFiles('base/.git/HEAD') != ''
-        continue-on-error: true
         uses: actions/cache/save@v4
+        continue-on-error: true
         with:
           path: base/.git
           key: sweep-base-${{ github.run_id }}-${{ github.run_attempt }}
