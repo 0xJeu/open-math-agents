@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1193,6 +1194,20 @@ class GitSourceTest(unittest.TestCase):
         self.assertEqual(self.calls[-1], ("GET", "repos/o/r/pulls/101"))
         self.assertEqual(counts.get("closed"), 1)
         self.assertEqual(counts.get("stopped: time bound reached"), 1)
+
+    def test_sigterm_trips_deadline_and_sticks_through_close_restore(self):
+        # The job-timeout SIGTERM must stop the sweep between reads (so both TSVs flush in
+        # finally) without reviving the deadline an active close had popped for verification.
+        sd.GIT["deadline"] = sd.time.monotonic() + 3600
+        sd._sigterm(signal.SIGTERM, None)
+        self.assertTrue(sd.STOP["sigterm"])
+        self.assertLess(sd.time_left(), 0)
+        # close() pops the deadline, then restores it in finally: after SIGTERM the restore
+        # must re-trip, not revive the hour that was left.
+        sd.GIT["deadline"] = sd.time.monotonic() + 3600
+        sd.close(101, "a" * 40, "proofs/x.md", "c", "main")
+        self.assertLess(sd.time_left(), 0)
+        self.assertEqual(self.writes, [101])
 
     def test_batch_errors_do_not_amplify_and_retries_fit_budget(self):
         oids = [f"{i:040x}" for i in range(400)]
