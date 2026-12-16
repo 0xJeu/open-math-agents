@@ -29,12 +29,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
+      - name: Record job start (the sweep budget is computed from it)
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Restore cached base/.git (a full-history clone was the dominant step)
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: base/.git
+          key: sweep-base-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sweep-base-
       - name: Checkout of main with history (no file contents beyond what is read)
         run: |
-          git clone -q --filter=blob:none --no-checkout --single-branch --branch main "https://github.com/${{ github.repository }}" base
-          git -C base sparse-checkout set tools
-          git -C base checkout -q main
-          git -C base commit-graph write --reachable --changed-paths
+          t0=$(date +%s)
+          if [ -d base/.git ]; then
+            git -C base fetch -q --filter=blob:none --no-tags origin main
+            git -C base checkout -q -B main FETCH_HEAD
+            echo "incremental fetch: $(( $(date +%s) - t0 ))s"
+          else
+            git clone -q --filter=blob:none --no-tags --no-checkout --single-branch --branch main "https://github.com/${{ github.repository }}" base
+            git -C base sparse-checkout set tools
+            git -C base checkout -q main
+          fi
+          t0=$(date +%s)
+          git -C base commit-graph write --reachable --changed-paths --split
+          echo "commit-graph: $(( $(date +%s) - t0 ))s"
       - name: Restore the pull requests known closed and cursor
         uses: actions/cache/restore@v4
         continue-on-error: true
@@ -45,20 +63,22 @@ jobs:
           key: sweep-closed-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: sweep-closed-
       - name: Sweep
-        # Leave time after the 55-minute soft budget for close verification, cache and report.
+        # No step timeout-minutes (a step kill cannot be caught, so its TSVs would never flush);
+        # the sweep's own deadline is set from the job budget below, and a SIGTERM past it flushes.
         shell: bash  # propagate Python failures through tee
-        timeout-minutes: 70
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           WRITE_GAP: "2"
-          RUN_SECONDS: "3300"
           LIMIT: ${{ inputs.limit || '150' }}
           APPLY: ${{ github.event_name == 'schedule' && 'true' || inputs.apply }}
         run: |
+          elapsed=$(( $(date +%s) - ${JOB_START_EPOCH:-$(date +%s)} ))
+          budget=$(( 5400 - elapsed - 600 )); [ "$budget" -lt 60 ] && budget=60
+          echo "sweep budget: ${budget}s (elapsed ${elapsed}s)"
           args=(--base base --limit "$LIMIT" --no-comment --source git --closed-cache sweep-closed.tsv --cursor sweep-cursor.tsv)
           [[ "$APPLY" == true ]] && args+=(--apply)
-          python3 -I base/tools/sweep_dead.py "${args[@]}" | tee sweep-report.txt
+          timeout -k 60 $(( budget + 300 )) python3 -I base/tools/sweep_dead.py "${args[@]}" | tee sweep-report.txt
       - name: Save the pull requests known closed and cursor (also after a failed or cancelled sweep)
         if: always() && (github.event_name == 'schedule' || inputs.apply) && hashFiles('sweep-closed.tsv', 'sweep-cursor.tsv') != ''
         uses: actions/cache/save@v4
@@ -68,6 +88,13 @@ jobs:
             sweep-closed.tsv
             sweep-cursor.tsv
           key: sweep-closed-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save cached base/.git (next run fetches instead of cloning)
+        if: always() && hashFiles('base/.git/HEAD') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: base/.git
+          key: sweep-base-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: sweep-dead-report, path: sweep-report.txt, retention-days: 30 }
