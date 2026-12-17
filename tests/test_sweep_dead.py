@@ -1197,26 +1197,34 @@ class GitSourceTest(unittest.TestCase):
 
     def test_sigterm_flushes_cache_and_cursor_without_skipping_undecided(self):
         # A job-timeout SIGTERM mid-sweep must flush the closed cache and cursor
-        # (finally blocks) while leaving the undecided PR at the cursor for the
-        # next run -- not skip it, and not lose the closes already verified.
-        def handler(signum, frame):
-            sd._sigterm(signum, frame)
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        old = signal.signal(signal.SIGTERM, handler)
+        # while leaving the undecided PR at the cursor for the next run -- not
+        # skip it, and not lose the closes already verified. SIGTERM lands
+        # during 101's close (deadline popped there), so this also covers
+        # close() re-tripping instead of reviving the old deadline.
+        self.add(101, "proofs/A.lean", SAME)
+        self.add(102, "proofs/A.lean", "-- second\n" + LONG)
+        self.add(103, "proofs/A.lean", "-- third\n" + LONG)
+        cursor = os.path.join(self.tmp.name, "cursor.tsv")
+        cache = os.path.join(self.tmp.name, "closed.tsv")
+        old = signal.signal(signal.SIGTERM, signal.SIG_DFL)
         self.addCleanup(signal.signal, signal.SIGTERM, old)
         self.addCleanup(sd.STOP.pop, "sigterm", None)
-        sd.STOP.pop("sigterm", None)
-        real_read = sd.read
-        def read_then_sigterm(*args, **kwargs):
-            out = real_read(*args, **kwargs)
-            os.kill(os.getpid(), signal.SIGTERM)
-            return out
-        sd.read = read_then_sigterm
-        self.addCleanup(setattr, sd, "read", real_read)
-        counts = self.sweep([101, 102, 103], "--run-seconds", "3600")
+        api = self.api
+        fired = []
+        def api_then_sigterm(cmd, inp):
+            result = api(cmd, inp)
+            if cmd[3] == "PATCH" and not fired:
+                fired.append(True)
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+        with mock.patch.object(sd, "CHUNK", 1), mock.patch.object(sd, "_run", api_then_sigterm):
+            counts = self.sweep("--apply", "--no-comment", "--cursor", cursor,
+                                "--closed-cache", cache, "--run-seconds", "3600")
         self.assertTrue(sd.STOP.get("sigterm"))
         self.assertEqual(self.writes, [101])
-        self.assertEqual(self.cursor, 101)  # 102 undecided: next run resumes there
+        self.assertEqual(sd.read_cursor(cursor), (101, 103))  # 102 undecided: next run resumes there
+        self.assertIn(101, sd.read_cache(cache))
+        self.assertEqual(counts.get("closed"), 1)
         self.assertEqual(counts.get("stopped: time bound reached"), 1)
 
     def test_batch_errors_do_not_amplify_and_retries_fit_budget(self):
